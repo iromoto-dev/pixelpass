@@ -439,7 +439,7 @@ button.btn.icon { padding: 9px; }
         <canvas id="pxView" class="px" role="img" aria-label="Its pixel art"></canvas>
         <button type="button" class="hint-tag anim-btn" id="animPlay" title="Pause the animation" hidden><svg viewBox="0 0 10 10" fill="currentColor"><path d="M1.5 1h2.5v8H1.5zM6 1h2.5v8H6z"/></svg><span>Pause</span></button>
         <i class="bar"></i><button type="button" class="tag l" data-side="picture" title="Show only the picture (click again to compare)">Picture</button><button type="button" class="tag r" data-side="pixel" title="Show only the pixel art (click again to compare)">Pixel art</button>
-        <span class="hint-tag" id="cutHint">Click or drag to keep the line there</span>
+        <span class="hint-tag" id="cutHint">Click or drag to move the line · double-click to let it follow the mouse</span>
         <span class="hint-tag note-tag" id="stageNote" role="status" hidden></span>
         <button type="button" class="hint-tag note-tag copy-now" id="copyNow" title="This browser only lets a page copy right after a click" hidden>Click here to copy the pixel art</button>
       </div>
@@ -517,15 +517,16 @@ button.btn.icon { padding: 9px; }
         <p class="hint" id="gridInfo"></p>
       </div>
       <div class="slider" id="colorsRow"><label for="colors">Colors</label><output id="colorsOut" for="colors"></output><input type="range" id="colors" min="4" max="64" step="1"></div>
-      <div class="slider"><label for="dither">Dither</label><output id="ditherOut" for="dither"></output><input type="range" id="dither" min="0" max="1" step="0.05"></div>
+      <div class="slider" id="ditherRow"><label for="dither">Dither</label><output id="ditherOut" for="dither"></output><input type="range" id="dither" min="0" max="1" step="0.05"></div>
       <details class="more" id="more">
         <summary>More settings</summary>
         <div class="inner">
-      <div class="slider"><label for="edges">Crisp edges</label><output id="edgesOut" for="edges"></output><input type="range" id="edges" min="0.02" max="0.2" step="0.01"></div>
+      <div class="slider" id="edgesRow"><label for="edges">Crisp edges</label><output id="edgesOut" for="edges"></output><input type="range" id="edges" min="0.02" max="0.2" step="0.01"></div>
       <div class="slider"><label for="contrast">Contrast</label><output id="contrastOut" for="contrast"></output><input type="range" id="contrast" min="0.8" max="1.4" step="0.02"></div>
       <div class="slider"><label for="sat">Saturation</label><output id="satOut" for="sat"></output><input type="range" id="sat" min="0.5" max="1.6" step="0.02"></div>
       <div class="slider" id="boostRow"><label for="boost">Detail boost</label><output id="boostOut" for="boost"></output><input type="range" id="boost" min="0" max="1.5" step="0.05"></div>
       <div class="slider" id="keepRow"><label for="keep">Keep specks</label><output id="keepOut" for="keep"></output><input type="range" id="keep" min="0.05" max="1" step="0.01" title="Specks that stand out more than this stay; at the right end every speck melts away"></div>
+      <label class="check" title="Fewer stray pixels. Hides dither."><input type="checkbox" id="calm"> Calm surfaces</label>
       <label class="check"><input type="checkbox" id="clean"> Clean up lone pixels</label>
       <label class="check" title="Lit edges, windows and stars thinner than one pixel are kept (off: they melt into the big shapes)"><input type="checkbox" id="thin"> Keep thin details</label>
       <label class="check" title="Small colorful areas get their own colors like big ones (off: the picture's own color mix, light and dark weigh more)"><input type="checkbox" id="balance"> Balance the colors</label>
@@ -630,9 +631,10 @@ const PALETTES = {
   db32: ["000000","222034","45283c","663931","8f563b","df7126","d9a066","eec39a","fbf236","99e550","6abe30","37946e","4b692f","524b24","323c39","3f3f74","306082","5b6ee1","639bff","5fcde4","cbdbfc","ffffff","9badb7","847e87","696a6a","595652","76428a","ac3232","d95763","d77bba","8f974a","8a6f30"],
   pico8: ["000000","1d2b53","7e2553","008751","ab5236","5f574f","c2c3c7","fff1e8","ff004d","ffa300","ffec27","00e436","29adff","83769c","ff77a8","ffccaa"],
 };
-const DEFAULTS = { palette: "own", size: 2, thin: true, balance: true, colors: 32, dither: 0.6, edges: 0.06, contrast: 1.08, sat: 1.12, boost: 0, keep: 0.2, clean: true };
+const DEFAULTS = { palette: "own", size: 2, thin: true, balance: true, colors: 32, dither: 0.6, edges: 0.06, contrast: 1.08, sat: 1.12, boost: 0, keep: 0.2, clean: true, calm: false };
 const MAX_ROWS = 480, MAX_PIXELS = 480 * 854;      // the work stays a second or two on a phone
 const BLOCK = 4, SPECK = 2;
+const CALM_PASSES = 4, CALM_COST = 0.01;           // calm surfaces: rounds, and what each neighbour of another color costs
 
 // ---------------------------------------------------------------- color (OKLab)
 const LIN = new Float32Array(256);
@@ -814,6 +816,52 @@ function cleanSpecks(idx, w, h, light, keep) {
   return out;
 }
 
+// 5. calm surfaces: each pixel's color chosen with its 8 neighbours counted (iterated conditional modes): the cost of a
+//    palette color is its distance to the pixel plus CALM_COST for every neighbour of another color, so a surface
+//    between two palette colors stops flipping pixel by pixel (dither included: it turns into flat bands), while real
+//    edges (a far bigger distance) stay. All pixels move at once per round; transparent ones (-1) stay as they are.
+//    Only the nearest color and the neighbours' colors can win (any other costs more than the nearest), so at most
+//    9 candidates per pixel.
+function calmSurfaces(idx, lab, w, h, pl, lw, near) {
+  const N = w * h, cand = new Int32Array(9), cc = new Int32Array(9);   // candidates, and how many neighbours have each
+  let cur = idx, next = new Int32Array(N);
+  for (let pass = 0; pass < CALM_PASSES; pass++) {
+    let moved = 0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x, v = cur[i];
+      if (v < 0) { next[i] = v; continue; }
+      let m = 0, nc = 1; cand[0] = near[i]; cc[0] = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= h) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          if ((!dy && !dx) || xx < 0 || xx >= w) continue;
+          const q = cur[yy * w + xx];
+          if (q < 0) continue;
+          m++;
+          let f = 0;
+          while (f < nc && cand[f] !== q) f++;
+          if (f === nc) { cand[nc] = q; cc[nc++] = 1; } else cc[f]++;
+        }
+      }
+      if (cc[0] === m) { next[i] = cand[0]; if (cand[0] !== v) moved++; continue; }   // the nearest, and all neighbours have it
+      const l0 = lab[i * 3], a0 = lab[i * 3 + 1], b0 = lab[i * 3 + 2];
+      let best = v, bc = Infinity;
+      for (let f = 0; f < nc; f++) {
+        const c = cand[f], e0 = (l0 - pl[c * 3]) * lw, e1 = a0 - pl[c * 3 + 1], e2 = b0 - pl[c * 3 + 2];
+        const cost = Math.sqrt(e0 * e0 + e1 * e1 + e2 * e2) + CALM_COST * (m - cc[f]);
+        if (cost < bc) { bc = cost; best = c; }
+      }
+      next[i] = best;
+      if (best !== v) moved++;
+    }
+    [cur, next] = [next, cur];
+    if (!moved) break;
+  }
+  if (cur !== idx) idx.set(cur);
+}
+
 // detail boost: lightness minus its Gaussian blur (sigma 1.2, edges clamped)
 function boostDetail(lab, w, h, amount) {
   const sigma = 1.2, r = Math.ceil(sigma * 3), k = [];
@@ -863,6 +911,7 @@ function makePalette(lab, N, o, A) {
 function quantize(lab, prep, w, h, o, pal) {
   const N = w * h, lw = o.balance ? 1.0 : 1.6, spread = prep.spread, A = prep.alpha;
   const P = pal.length, idx = new Int32Array(N), pl = new Float64Array(pal.flat());
+  const near = o.calm ? new Int32Array(N) : null;     // calm surfaces: every pixel's nearest color
   // 4. ordered dither between the two nearest colors, only where the picture is smooth
   const L = (j, own) => A && !A[j] ? own : lab[j * 3];     // a transparent neighbour makes no edge
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
@@ -886,7 +935,9 @@ function quantize(lab, prep, w, h, o, pal) {
     const d = o.dither * Math.min(1, Math.max(0, 1 - edge / Math.max(o.edges, 1e-6)));
     const tt = Math.min(1, Math.max(0, (t - 0.5) / Math.max(d, 1e-3) + 0.5));
     idx[i] = tt > BAYER[(y % 4) * 4 + (x % 4)] ? i2 : i1;
+    if (near) near[i] = i1;
   }
+  if (near) calmSurfaces(idx, lab, w, h, pl, lw, near);
   return o.clean ? cleanSpecks(idx, w, h, pal.map(p => p[0]), o.keep >= 1 ? 9 : o.keep) : idx;
 }
 function pixelate(prep, w, h, o) {
@@ -916,6 +967,8 @@ function syncControls() {
   document.getElementById("clean").checked = !!o.clean;
   document.getElementById("thin").checked = !!o.thin;
   document.getElementById("balance").checked = !!o.balance;
+  document.getElementById("calm").checked = !!o.calm;
+  document.getElementById("ditherRow").hidden = !!o.calm;           // calm smooths the dither away: its slider would do nothing
   document.getElementById("colorsRow").classList.toggle("off", o.palette !== "own");
   document.getElementById("colors").disabled = o.palette !== "own";
   document.getElementById("keepRow").classList.toggle("off", !o.clean);
@@ -950,6 +1003,7 @@ document.getElementById("palette").addEventListener("change", e => { S.opts.pale
 document.getElementById("clean").addEventListener("change", e => { S.opts.clean = e.target.checked; changed(); });
 document.getElementById("thin").addEventListener("change", e => { S.opts.thin = e.target.checked; changed(); });
 document.getElementById("balance").addEventListener("change", e => { S.opts.balance = e.target.checked; changed(); });
+document.getElementById("calm").addEventListener("change", e => { S.opts.calm = e.target.checked; changed(); });
 document.querySelectorAll("#size button").forEach(b => b.addEventListener("click", () => { S.opts.size = +b.dataset.v; changed(); }));
 document.getElementById("sizeRange").addEventListener("input", e => { S.opts.size = +e.target.value; changed(); });
 document.getElementById("reset").addEventListener("click", () => { S.opts = { ...DEFAULTS }; changed(); });
@@ -1392,16 +1446,18 @@ document.getElementById("presetAdd").addEventListener("click", () => {
 });
 document.getElementById("presetName").addEventListener("input", () => { if (!document.getElementById("preset").value) renderPresets(); });
 
-// before/after: by itself the line follows the pointer and stays where the pointer left it; a click or a drag keeps
+// before/after: the line starts still in the middle (following the mouse from the first moment was annoying); a
+// double-click lets it follow the pointer, then it stays where the pointer left it; a click or a drag keeps
 // it where it lands (it used to hand a drag back to following, so a line dragged to an edge and let go outside the
 // picture snapped back to the middle); a double-click lets it follow again; a label shows only that side
-const cut = { pinned: false, down: null, dragged: false, follow: false, only: null };
+const cut = { pinned: true, down: null, dragged: false, follow: false, only: null };
 const setCut = f => stage.style.setProperty("--cut", `${(Math.min(1, Math.max(0, f)) * 100).toFixed(2)}%`);
 // where the pointer is along the line's way: the area, or with the viewer the visible picture (the line stays on it)
 const fracAt = e => { if (viewer.on) return viewer.frac(e.clientX); const r = stage.getBoundingClientRect(); return (e.clientX - r.left) / r.width; };
 const cutHint = t => { document.getElementById("cutHint").textContent = t; };
 const FOLLOW_HINT = TOUCH ? "Tap or drag to move the line" : "Click or drag to keep the line there";
-cutHint(FOLLOW_HINT);
+const START_HINT = TOUCH ? FOLLOW_HINT : "Click or drag to move the line · double-click to let it follow the mouse";
+cutHint(START_HINT);
 function markOnly(side) {
   cut.only = side;
   stage.querySelectorAll(".tag").forEach(t => t.classList.toggle("on", t.dataset.side === side));
@@ -1449,7 +1505,7 @@ for (const t of stage.querySelectorAll(".tag")) {
   for (const ev of ["pointerdown", "pointerup", "pointermove", "dblclick"]) t.addEventListener(ev, e => e.stopPropagation());
   t.addEventListener("click", () => {
     const side = t.dataset.side;
-    if (cut.only === side) { cut.follow = false; follow(0.5); return; }         // again: both sides
+    if (cut.only === side) { cut.follow = false; keepAt(0.5, START_HINT); return; }   // again: both sides, still
     const again = TOUCH ? "tap" : "click";
     keepAt(side === "picture" ? 1 : 0, side === "picture" ? `Only the picture · ${again} Picture again to compare`
                                                            : `Only the pixel art · ${again} Pixel art again to compare`);
